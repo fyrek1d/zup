@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# zup: upload screenshots and files to a Zipline (v4) server and copy the link.
+# Big files are sent in chunks, so they get past per-request upload limits
+# (e.g. Cloudflare's 100 MB cap) without any changes on the server side.
+# https://github.com/fyrek1d/zup  (MIT)
+set -euo pipefail
+
+VERSION=1.0.0
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/zup"
+CHUNK=$(( ${ZUP_CHUNK_MB:-25} * 1024 * 1024 ))
+LIMIT=$(( ${ZUP_LIMIT_MB:-90} * 1024 * 1024 ))
+
+usage() {
+  cat <<EOF
+zup $VERSION: upload to Zipline and copy the link
+
+Usage:
+  zup                  take a region screenshot and upload it
+  zup FILE [FILE...]   upload files (any size; big ones are chunked)
+  zup --setup          save your Zipline URL and token
+  zup --help | --version
+
+Config: $CONF_DIR/url and $CONF_DIR/token
+        (or the ZIPLINE_URL / ZIPLINE_TOKEN environment variables)
+Tuning: ZUP_LIMIT_MB (default 90): files larger than this are chunked
+        ZUP_CHUNK_MB (default 25): chunk size; keep it under your proxy's limit
+EOF
+}
+
+notify() { command -v notify-send >/dev/null && notify-send "$@" 2>/dev/null || true; }
+die() { echo "zup: $*" >&2; notify -u critical "zup" "$*"; exit 1; }
+
+setup() {
+  local url token
+  read -rp "Zipline URL (e.g. https://i.example.com): " url
+  url=${url%/}
+  [[ $url == http*://* ]] || die "URL must start with http:// or https://"
+  read -rsp "Token (Zipline → profile menu → Settings → Token; input hidden): " token; echo
+  [ -n "$token" ] || die "empty token"
+  mkdir -p "$CONF_DIR"
+  printf '%s\n' "$url" > "$CONF_DIR/url"
+  ( umask 077; printf '%s' "$token" > "$CONF_DIR/token" )
+  echo "Saved to $CONF_DIR. Try: zup some-file.png"
+}
+
+case "${1:-}" in
+  -h|--help) usage; exit 0 ;;
+  -V|--version) echo "zup $VERSION"; exit 0 ;;
+  --setup) setup; exit 0 ;;
+esac
+
+for c in curl jq; do command -v "$c" >/dev/null || die "missing dependency: $c"; done
+SERVER="${ZIPLINE_URL:-$(cat "$CONF_DIR/url" 2>/dev/null || true)}"; SERVER=${SERVER%/}
+TOKEN="${ZIPLINE_TOKEN:-$(cat "$CONF_DIR/token" 2>/dev/null || true)}"
+[ -n "$SERVER" ] && [ -n "$TOKEN" ] || die "not configured. Run: zup --setup"
+
+tmp=$(mktemp -d); trap 'rm -rf "$tmp"' EXIT
+
+safe_name() { local n; n=$(basename -- "$1"); n=${n//[^A-Za-z0-9._-]/_}; echo "${n:-file}"; }
+mime_of() { file -b --mime-type -- "$1" 2>/dev/null || echo application/octet-stream; }
+
+api() { # api <curl args...>: prints the body, dies on an HTTP error
+  local out code
+  out=$(curl -sS -w '\n%{http_code}' -H "authorization: $TOKEN" "$@") || die "network error talking to $SERVER"
+  code=${out##*$'\n'}; out=${out%$'\n'*}
+  [[ $code == 2* ]] || die "upload failed (HTTP $code): $(jq -r '.message // .error // .' <<<"$out" 2>/dev/null || echo "$out")"
+  printf '%s' "$out"
+}
+
+upload_single() {
+  local f=$1 name; name=$(safe_name "$f")
+  api -F "file=@$f;filename=$name;type=$(mime_of "$f")" "$SERVER/api/upload" | jq -r '.files[0].url'
+}
+
+# Zipline v4 partial uploads: sequential chunks to /api/upload/partial with a
+# content-range header; each non-final reply carries a single-use partialToken
+# that must be sent as x-zipline-p-token with the next chunk.
+upload_chunked() {
+  local f=$1 size name mime ename ptoken="" start end last n=0 total resp
+  size=$(stat -c%s -- "$f"); name=$(safe_name "$f"); mime=$(mime_of "$f")
+  ename=$(jq -rn --arg s "$name" '$s|@uri')
+  total=$(( (size + CHUNK - 1) / CHUNK ))
+  for ((start = 0; start < size; start += CHUNK)); do
+    n=$((n + 1)); end=$((start + CHUNK - 1)); ((end >= size)) && end=$((size - 1))
+    last=false; ((end == size - 1)) && last=true
+    tail -c +$((start + 1)) -- "$f" | head -c $((end - start + 1)) > "$tmp/chunk"
+    printf 'zup: %s chunk %d/%d\r' "$name" "$n" "$total" >&2
+    resp=$(api -F "file=@$tmp/chunk;filename=$name;type=$mime" \
+      -H "content-range: bytes $start-$end/$size" \
+      -H "x-zipline-p-filename: $ename" \
+      -H "x-zipline-p-content-type: $mime" \
+      -H "x-zipline-p-content-length: $size" \
+      -H "x-zipline-p-lastchunk: $last" \
+      ${ptoken:+-H "x-zipline-p-token: $ptoken"} \
+      "$SERVER/api/upload/partial")
+    ptoken=$(jq -r '.partialToken // empty' <<<"$resp")
+  done
+  echo >&2
+  jq -r '.files[0].url' <<<"$resp"
+}
+
+screenshot() {
+  local out="$tmp/screenshot-$(date +%F_%H-%M-%S).png"
+  if command -v flameshot >/dev/null; then flameshot gui --raw > "$out" 2>/dev/null || true
+  elif [ -n "${WAYLAND_DISPLAY:-}" ] && command -v grim >/dev/null && command -v slurp >/dev/null; then
+    local g; g=$(slurp) || exit 0; grim -g "$g" "$out"
+  elif command -v maim >/dev/null; then maim -s "$out" || exit 0
+  else die "no screenshot tool found (install flameshot)"; fi
+  [ -s "$out" ] || exit 0   # cancelled
+  echo "$out"
+}
+
+[ $# -gt 0 ] || set -- "$(screenshot)"
+
+urls=()
+for f in "$@"; do
+  [ -f "$f" ] || die "not a file: $f"
+  if (( $(stat -c%s -- "$f") > LIMIT )); then u=$(upload_chunked "$f"); else u=$(upload_single "$f"); fi
+  [[ $u == http* ]] || die "server did not return a link for $f"
+  urls+=("$u")
+done
+
+printf '%s\n' "${urls[@]}"
+joined=$(printf '%s\n' "${urls[@]}")
+if [ -n "${WAYLAND_DISPLAY:-}" ] && command -v wl-copy >/dev/null; then printf '%s' "$joined" | wl-copy
+elif command -v xclip >/dev/null; then printf '%s' "$joined" | xclip -selection clipboard
+fi
+notify "zup" "Link copied: ${urls[-1]}"
